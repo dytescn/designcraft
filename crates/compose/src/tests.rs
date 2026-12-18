@@ -6321,6 +6321,257 @@ fn drop_cap_box_follows_vertical_justification() {
     assert!((db.rect.y0 - da.rect.y0 - dy).abs() < 1e-6 && (db.rect.y1 - da.rect.y1 - dy).abs() < 1e-6);
 }
 
+/// Ink top and bottom of a placed glyph on a line at `baseline`, y-down.
+fn ink_span(g: &PlacedGlyph, baseline: f64) -> (f64, f64) {
+    let ink = designcraft_geom::Shape::bounding_box(&*designcraft_fonts::FontDb::global().outline(&g.face, g.gid));
+    (baseline + g.y + ink.y0 * g.sy, baseline + g.y + ink.y1 * g.sy)
+}
+
+/// Hangul has no cap height: a Hangul drop cap scaled by the cap height comes out too large and
+/// runs into the line below its last one.
+#[test]
+fn a_hangul_drop_cap_is_sized_by_its_ink() {
+    // 가 is drawn as g (ink below the baseline, none up to the cap line), the text after it as H.
+    let mut map = vec![('가', 'g'), (' ', ' ')];
+    map.extend("나다라마바사".chars().map(|c| (c, 'H')));
+    let font = designcraft_fonts::testing::font_mapping("DC Test Drop Hangul", &map).unwrap();
+    designcraft_fonts::FontDb::global().add_font(font);
+    let text = ["가나다라 마바사"; 30].join(" ");
+    let (mut d, sid, _) = drop_doc(&text, drop_cap(3, 1));
+    d.story_mut(sid).unwrap().format_chars(0..text.len(), |f| f.over.font_family = Some("DC Test Drop Hangul".into()));
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    let lines = all_lines(&cs);
+    let dc = &lines[0].glyphs[0];
+    assert_eq!((dc.byte, dc.len), (0, '가'.len_utf8()));
+    let (top, bottom) = ink_span(dc, lines[0].baseline);
+    let body = lines[0].glyphs.iter().find(|g| g.byte == '가'.len_utf8()).unwrap();
+    // Its ink runs from the ink top of the text on line 1 down to the ink bottom of the text on
+    // line 3 (its 가s, drawn as g), not past it into line 4.
+    let text_bottom = lines[2].glyphs.iter().map(|g| ink_span(g, lines[2].baseline)).filter(|(t, b)| b > t).map(|(_, b)| b).fold(f64::MIN, f64::max);
+    assert!(text_bottom > lines[2].baseline + 1.0, "line 3's text is inked below its baseline");
+    assert!((bottom - text_bottom).abs() < 0.01, "ink bottom {bottom}, line 3's text {text_bottom}");
+    assert!((top - ink_span(body, lines[0].baseline).0).abs() < 0.01, "ink top {top}");
+    // A one-line drop cap keeps its size and its baseline.
+    let (mut d, sid, _) = drop_doc(&text, drop_cap(1, 1));
+    d.story_mut(sid).unwrap().format_chars(0..text.len(), |f| f.over.font_family = Some("DC Test Drop Hangul".into()));
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    let line = all_lines(&cs)[0];
+    let (dc, body) = (&line.glyphs[0], line.glyphs.iter().find(|g| g.byte == '가'.len_utf8()).unwrap());
+    assert!((dc.sy - body.sy).abs() < 1e-9 && dc.y.abs() < 1e-9, "one-line drop cap: sy {} vs {}, y {}", dc.sy, body.sy, dc.y);
+}
+
+/// A three-line drop cap of 가 drawn as `glyph` (font `family`), the text after it (no 가) as H,
+/// after `edit` (given the story and its text's length).
+fn hangul_drop_cap(family: &str, glyph: char, edit: impl FnOnce(&mut designcraft_doc::Story, usize)) -> ComposedStory {
+    hangul_drop_cap_of(family, glyph, 'H', "가", edit)
+}
+
+/// A three-line drop cap of `cap` (its 가 drawn as `glyph`), the text after it drawn as `body`.
+fn hangul_drop_cap_of(family: &str, glyph: char, body: char, cap: &str, edit: impl FnOnce(&mut designcraft_doc::Story, usize)) -> ComposedStory {
+    let mut map = vec![
+        ('가', glyph),
+        (' ', ' '),
+        ('\u{A0}', ' '),
+        ('\u{202F}', ' '),
+        ('Ａ', 'A'),
+        ('１', '1'),
+        ('“', '"'),
+        ('"', '"'),
+        ('(', '('),
+        ('「', '('),
+        ('（', '('),
+        ('、', ','),
+    ];
+    map.extend("나다라마바사".chars().map(|c| (c, body)));
+    let font = designcraft_fonts::testing::font_mapping(family, &map).unwrap();
+    designcraft_fonts::FontDb::global().add_font(font);
+    let text = format!("{cap}{}", ["나다라 마바사"; 30].join(" "));
+    let (mut d, sid, _) = drop_doc(&text, drop_cap(3, cap.chars().count() as u32));
+    let story = d.story_mut(sid).unwrap();
+    story.format_chars(0..text.len(), |f| f.over.font_family = Some(family.into()));
+    edit(story, text.len());
+    compose_story(&d, sid, &ComposeOptions::default())
+}
+
+/// CJK text is inked below its baseline too: a CJK drop cap is fitted ink to ink, its ink bottom
+/// on the text's ink bottom on its last line, not on the baseline above it.
+#[test]
+fn a_cjk_drop_cap_ends_at_the_ink_bottom_of_the_text_beside_it() {
+    // The text after the drop cap is drawn as p (ink below the baseline).
+    let cs = hangul_drop_cap_of("DC Test Drop Hangul Inked Text", 'g', 'p', "가", |_, _| {});
+    let lines = all_lines(&cs);
+    let dc = &lines[0].glyphs[0];
+    let (top, bottom) = ink_span(dc, lines[0].baseline);
+    let body = |l: usize| {
+        let line = lines[l];
+        // The first inked glyph of the text (spaces have no ink).
+        let inked = line.glyphs.iter().filter(|g| g.byte > 0).map(|g| ink_span(g, line.baseline)).find(|(t, b)| b > t);
+        inked.unwrap()
+    };
+    assert!(body(2).1 > lines[2].baseline + 1.0, "the text is inked below its baseline");
+    assert!((bottom - body(2).1).abs() < 0.01, "ink bottom {bottom}, the text's on line 3 {}", body(2).1);
+    assert!((top - body(0).0).abs() < 0.01, "ink top {top}, the text's on line 1 {}", body(0).0);
+}
+
+/// The text's ink is measured on its first CJK characters (up to 16) and stands for every line:
+/// line N isn't set until the cap's size is known, so its own characters don't move the cap. With
+/// shallow text first and deep text only later (and the other way round), the cap's ink bottom
+/// sits the sample's depth below line 3's baseline, not at line 3's own ink bottom.
+#[test]
+fn a_cjk_drop_cap_is_fitted_to_the_ink_of_the_first_characters_after_it() {
+    // 나 is drawn as H (no ink below the baseline), 다 as p (ink below it).
+    let map = [('가', 'g'), ('나', 'H'), ('다', 'p'), (' ', ' ')];
+    let font = designcraft_fonts::testing::font_mapping("DC Test Drop Hangul Sample", &map).unwrap();
+    designcraft_fonts::FontDb::global().add_font(font);
+    for (first, later) in [('나', '다'), ('다', '나')] {
+        // 16 characters of `first` (the sample), then `later` to the end.
+        let word = |c: char| c.to_string().repeat(4);
+        let mut words = vec![word(first); 4];
+        words.extend(std::iter::repeat_n(word(later), 60));
+        let text = format!("가{}", words.join(" "));
+        let (mut d, sid, _) = drop_doc(&text, drop_cap(3, 1));
+        d.story_mut(sid).unwrap().format_chars(0..text.len(), |f| f.over.font_family = Some("DC Test Drop Hangul Sample".into()));
+        let cs = compose_story(&d, sid, &ComposeOptions::default());
+        let lines = all_lines(&cs);
+        let (_, bottom) = ink_span(&lines[0].glyphs[0], lines[0].baseline);
+        let depth = |l: usize, c: char| {
+            let line = lines[l];
+            let of_c = |g: &&PlacedGlyph| g.byte > 0 && text.get(g.byte..).is_some_and(|s| s.starts_with(c));
+            line.glyphs.iter().filter(of_c).map(|g| ink_span(g, line.baseline).1 - line.baseline).fold(f64::MIN, f64::max)
+        };
+        let sample = depth(0, first);
+        let line_3 = depth(2, later);
+        assert!(line_3 > f64::MIN, "{first}…{later}: line 3 holds {later}");
+        assert!((sample - line_3).abs() > 1.0, "{first}…{later}: line 3's ink depth {line_3} differs from the sample's {sample}");
+        assert!(
+            (bottom - (lines[2].baseline + sample)).abs() < 0.01,
+            "{first}…{later}: ink bottom {bottom}, the sample's depth below line 3's baseline {}",
+            lines[2].baseline + sample
+        );
+    }
+}
+
+/// A space among a CJK drop cap's characters (가 and a space, two characters) keeps it CJK.
+#[test]
+fn a_space_in_a_cjk_drop_cap_keeps_it_sized_by_its_ink() {
+    let cs = hangul_drop_cap_of("DC Test Drop Hangul Space", 'g', 'H', "가 ", |_, _| {});
+    let lines = all_lines(&cs);
+    let dc = &lines[0].glyphs[0];
+    let (_, bottom) = ink_span(dc, lines[0].baseline);
+    assert!((bottom - lines[2].baseline).abs() < 0.01, "ink bottom {bottom}, line 3 {}", lines[2].baseline);
+}
+
+/// A nonbreaking space among a CJK drop cap's characters keeps it CJK, as a space does.
+#[test]
+fn a_nonbreaking_space_in_a_cjk_drop_cap_keeps_it_sized_by_its_ink() {
+    let cs = hangul_drop_cap_of("DC Test Drop Hangul Nbsp", 'g', 'H', "가\u{A0}", |_, _| {});
+    let lines = all_lines(&cs);
+    let dc = &lines[0].glyphs[0];
+    let (_, bottom) = ink_span(dc, lines[0].baseline);
+    assert!((bottom - lines[2].baseline).abs() < 0.01, "ink bottom {bottom}, line 3 {}", lines[2].baseline);
+}
+
+/// Punctuation and a narrow no-break space among a CJK drop cap's characters keep it CJK: only a
+/// letter or a digit that isn't CJK makes it mixed. Nor do they count toward its ink, CJK
+/// punctuation (「, （, 、) included: its CJK letter runs from the text's ink top on line 1 to its
+/// ink bottom on line 3, however far a quote or a bracket reaches.
+#[test]
+fn punctuation_in_a_cjk_drop_cap_keeps_it_sized_by_its_ink() {
+    for (family, cap) in [
+        ("DC Test Drop Hangul Curly Quote", "“가"),
+        ("DC Test Drop Hangul Quote", "\"가"),
+        ("DC Test Drop Hangul Paren", "(가"),
+        ("DC Test Drop Hangul Narrow Nbsp", "가\u{202F}"),
+        ("DC Test Drop Hangul Corner Bracket", "「가"),
+        ("DC Test Drop Hangul Fullwidth Paren", "（가"),
+        ("DC Test Drop Hangul Ideographic Comma", "가、"),
+    ] {
+        let cs = hangul_drop_cap_of(family, 'g', 'H', cap, |_, _| {});
+        let lines = all_lines(&cs);
+        let ga = cap.find('가').unwrap();
+        let dc = lines[0].glyphs.iter().find(|g| g.byte == ga).unwrap();
+        let (top, bottom) = ink_span(dc, lines[0].baseline);
+        assert!((bottom - lines[2].baseline).abs() < 0.01, "{cap}: ink bottom {bottom}, line 3 {}", lines[2].baseline);
+        let body = lines[0].glyphs.iter().find(|g| g.byte > cap.len()).unwrap();
+        assert!((top - ink_span(body, lines[0].baseline).0).abs() < 0.01, "{cap}: ink top {top}, the text's {}", ink_span(body, lines[0].baseline).0);
+    }
+}
+
+/// Text inked only below its baseline still has ink to measure: a CJK drop cap beside it is sized
+/// by that ink, not by the cap height.
+#[test]
+fn a_cjk_drop_cap_beside_text_inked_below_its_baseline_is_sized_by_its_ink() {
+    // The text after the drop cap is drawn as _ (ink only below the baseline).
+    let cs = hangul_drop_cap_of("DC Test Drop Hangul Underscore Text", 'g', '_', "가", |_, _| {});
+    let lines = all_lines(&cs);
+    let dc = &lines[0].glyphs[0];
+    let (top, bottom) = ink_span(dc, lines[0].baseline);
+    let body = |l: usize| {
+        let line = lines[l];
+        line.glyphs.iter().filter(|g| g.byte > 0).map(|g| ink_span(g, line.baseline)).find(|(t, b)| b > t).unwrap()
+    };
+    assert!(body(0).0 > lines[0].baseline, "the text is inked only below its baseline");
+    assert!((bottom - body(2).1).abs() < 0.01, "ink bottom {bottom}, the text's on line 3 {}", body(2).1);
+    assert!((top - body(0).0).abs() < 0.01, "ink top {top}, the text's on line 1 {}", body(0).0);
+}
+
+/// A fullwidth Latin letter or digit (Ａ, １) is a Latin letter or a digit: with one, a CJK drop
+/// cap is a mixed cap, sized by the cap height and set on its last line's baseline.
+#[test]
+fn a_fullwidth_letter_or_digit_makes_a_cjk_drop_cap_mixed() {
+    for (family, cap) in [("DC Test Drop Hangul Fullwidth A", "가Ａ"), ("DC Test Drop Hangul Fullwidth 1", "가１")] {
+        let cs = hangul_drop_cap_of(family, 'g', 'H', cap, |_, _| {});
+        let lines = all_lines(&cs);
+        let dc = &lines[0].glyphs[0];
+        assert!((lines[0].baseline + dc.y - lines[2].baseline).abs() < 1e-6, "{cap}: drop cap baseline {}", lines[0].baseline + dc.y);
+    }
+}
+
+/// Many CJK letters have no ink below the baseline (二, へ, ハ, and 으 in some Hangul fonts): a
+/// drop cap of one is lowered so its ink bottom still sits on its last line's baseline.
+#[test]
+fn a_cjk_drop_cap_inked_above_the_baseline_is_lowered_onto_it() {
+    // ^ is inked from 0.28 em up to 0.67 em, none of it below the baseline.
+    let cs = hangul_drop_cap("DC Test Drop Hangul Above", '^', |_, _| {});
+    let lines = all_lines(&cs);
+    let (dc, body) = (&lines[0].glyphs[0], lines[0].glyphs.iter().find(|g| g.byte == '가'.len_utf8()).unwrap());
+    let (top, bottom) = ink_span(dc, lines[0].baseline);
+    assert!((bottom - lines[2].baseline).abs() < 0.01, "ink bottom {bottom}, line 3 {}", lines[2].baseline);
+    assert!((top - ink_span(body, lines[0].baseline).0).abs() < 0.01, "ink top {top}");
+}
+
+/// A flat CJK cap (一, ー, 〜) is a stroke, not a letter-sized shape: sized by its ink it would be
+/// blown up to fill the drop. It keeps the cap-height sizing.
+#[test]
+fn a_flat_cjk_drop_cap_is_sized_by_the_cap_height() {
+    // ~ is inked from 0.26 em up to 0.4 em.
+    let cs = hangul_drop_cap("DC Test Drop Hangul Flat", '~', |_, _| {});
+    let lines = all_lines(&cs);
+    let (dc, body) = (&lines[0].glyphs[0], lines[0].glyphs.iter().find(|g| g.byte == '가'.len_utf8()).unwrap());
+    assert!((lines[0].baseline + dc.y - lines[2].baseline).abs() < 1e-6, "drop cap baseline {}", lines[0].baseline + dc.y);
+    let top = lines[2].baseline - cap_of(dc);
+    assert!((top - (lines[0].baseline - cap_of(body))).abs() < 0.01, "cap top {top}");
+}
+
+/// A CJK drop cap is fitted to the unshifted text, as a Latin one is to its cap height: a baseline
+/// shift on the drop cap moves it by that shift, one on the text beside it leaves it alone.
+#[test]
+fn a_cjk_drop_cap_is_fitted_before_baseline_shift() {
+    let family = "DC Test Drop Hangul Shift";
+    // The drop cap's ink bottom (relative to line 3's baseline) and its scale.
+    let fit = |cs: &ComposedStory| {
+        let lines = all_lines(cs);
+        let dc = &lines[0].glyphs[0];
+        (ink_span(dc, lines[0].baseline).1 - lines[2].baseline, dc.sy)
+    };
+    let plain = fit(&hangul_drop_cap(family, 'g', |_, _| {}));
+    let cap = '가'.len_utf8();
+    let raised = fit(&hangul_drop_cap(family, 'g', |s, _| s.format_chars(0..cap, |f| f.over.baseline_shift = Some(2.0))));
+    assert!((raised.0 - (plain.0 - 2.0)).abs() < 1e-6 && (raised.1 - plain.1).abs() < 1e-9, "{raised:?} vs {plain:?}");
+    let text = fit(&hangul_drop_cap(family, 'g', |s, n| s.format_chars(cap..n, |f| f.over.baseline_shift = Some(2.0))));
+    assert!((text.0 - plain.0).abs() < 1e-6 && (text.1 - plain.1).abs() < 1e-9, "{text:?} vs {plain:?}");
+}
+
 #[test]
 fn drop_cap_spans_lines_and_indents_them() {
     let text = [LOREM; 2].join(" ");
@@ -6727,6 +6978,88 @@ fn hebrew_drop_cap_scale_ignores_a_larger_quote_after_it() {
     let same = compose(None);
     let with_quote = compose(Some(20.0));
     assert!((same - with_quote).abs() < 1e-6 * same.abs().max(1.0), "plain scale {same}, with larger quote {with_quote}");
+}
+
+/// A Hebrew drop cap whose bet carries a sheva (drawn as Source Sans 3's n and combining dot
+/// below), in a paragraph of `direction`: its first line.
+fn pointed_drop_cap(direction: designcraft_doc::TextDirection) -> (ComposedStory, &'static str) {
+    const FAMILY: &str = "DC Test Hebrew Pointed Drop";
+    designcraft_fonts::FontDb::global()
+        .add_font(designcraft_fonts::testing::font_mapping(FAMILY, &[('ב', 'n'), ('\u{5B0}', '\u{323}'), (' ', ' ')]).unwrap());
+    let first = "ב\u{5B0}";
+    let text = format!("{first}{}", " בבב".repeat(60));
+    let para = ParaAttrs { direction: Some(direction), align: Some(Align::Right), ..drop_cap(3, 1) };
+    let (mut d, sid, _) = drop_doc_in(&text, Rect::new(0.0, 0.0, 120.0, 1000.0), para);
+    d.story_mut(sid).unwrap().format_chars(0..text.len(), |f| f.over.font_family = Some(FAMILY.into()));
+    (compose_story(&d, sid, &ComposeOptions::default()), first)
+}
+
+/// A placed glyph's ink in frame space, on a line at `baseline`.
+fn ink_of(g: &PlacedGlyph, baseline: f64) -> Rect {
+    let ink = designcraft_geom::Shape::bounding_box(&*designcraft_fonts::FontDb::global().outline(&g.face, g.gid));
+    Rect::new(g.x + ink.x0 * g.sx, baseline + g.y + ink.y0 * g.sy, g.x + ink.x1 * g.sx, baseline + g.y + ink.y1 * g.sy)
+}
+
+/// A vowel point under a drop cap hangs below the lines it drops: the line under them is set
+/// beside it too, clear of the point.
+#[test]
+fn hebrew_drop_cap_point_below_it_keeps_the_next_line_clear() {
+    let (cs, first) = pointed_drop_cap(designcraft_doc::TextDirection::RightToLeft);
+    let lines = all_lines(&cs);
+    assert!(lines.len() > 5);
+    let point = lines[0]
+        .glyphs
+        .iter()
+        .filter(|g| g.byte < first.len() && g.adv == 0.0)
+        .map(|g| ink_of(g, lines[0].baseline))
+        .find(|r| r.width() > 0.0)
+        .unwrap();
+    let tops = lines[3].glyphs.iter().filter(|g| g.visible).map(|g| ink_of(g, lines[3].baseline).y0).fold(f64::INFINITY, f64::min);
+    assert!(point.y1 > tops, "the point must reach down past the tops of line 4's letters");
+    for l in &lines[3..5] {
+        for g in l.glyphs.iter().filter(|g| g.byte >= first.len() && g.visible) {
+            let ink = ink_of(g, l.baseline);
+            let overlaps = ink.x0 < point.x1 && point.x0 < ink.x1 && ink.y0 < point.y1 && point.y0 < ink.y1;
+            assert!(!overlaps, "glyph at byte {} {ink:?} overlaps the point {point:?}", g.byte);
+        }
+    }
+}
+
+/// Align Left Edge measures a Hebrew drop cap's letter, not a vowel point the shaper sets before
+/// it, so in a left-to-right paragraph the letter starts at the frame edge.
+#[test]
+fn pointed_hebrew_drop_cap_starts_inside_a_left_to_right_frame() {
+    let (cs, first) = pointed_drop_cap(designcraft_doc::TextDirection::LeftToRight);
+    let line = &all_lines(&cs)[0];
+    let letter = line.glyphs.iter().find(|g| g.byte < first.len() && g.adv > 0.0).unwrap();
+    let ink = ink_of(letter, line.baseline);
+    assert!(ink.x0 >= -0.01 && ink.x0 < 0.5, "the letter's ink starts at {}", ink.x0);
+}
+
+/// A drop cap `first` (one cluster: a letter and a spacing mark that has an advance, as in an AAT
+/// font) set from a copy of the fixture font without its GDEF table, so no glyph is classed as a
+/// mark. `letters` maps the characters to Source Sans 3 glyphs.
+fn unclassed_drop_cap(family: &str, first: &str, letters: &[(char, char)]) -> ComposedStory {
+    let font = designcraft_fonts::testing::font_mapping(family, letters).unwrap();
+    designcraft_fonts::FontDb::global().add_font(designcraft_fonts::testing::without_table(&font, *b"GDEF").unwrap());
+    let text = format!("{first}{}", " n".repeat(120));
+    let para = ParaAttrs { direction: Some(designcraft_doc::TextDirection::LeftToRight), align: Some(Align::Left), ..drop_cap(3, 1) };
+    let (mut d, sid, _) = drop_doc_in(&text, Rect::new(0.0, 0.0, 120.0, 1000.0), para);
+    d.story_mut(sid).unwrap().format_chars(0..text.len(), |f| f.over.font_family = Some(family.into()));
+    compose_story(&d, sid, &ComposeOptions::default())
+}
+
+/// Without glyph classes the letter, not a mark of the same width after it, is the cluster's base:
+/// the letter's own descender doesn't widen the lines set beside the drop cap.
+#[test]
+fn drop_cap_in_an_unclassed_font_keeps_its_letters_descender_out_of_the_indent() {
+    let cs = unclassed_drop_cap("DC Test Unclassed Tie", "क\u{903}", &[('क', 'p'), ('\u{903}', 'd'), ('n', 'n'), (' ', ' ')]);
+    let lines = all_lines(&cs);
+    let cluster: Vec<_> = lines[0].glyphs.iter().filter(|g| g.byte == 0).collect();
+    assert_eq!(cluster.len(), 2);
+    assert!((cluster[0].adv - cluster[1].adv).abs() < 1e-9, "the letter and the mark tie in width");
+    let beside = |l: &Line| l.glyphs.iter().filter(|g| g.byte > 0 && g.visible).map(|g| g.x).fold(f64::INFINITY, f64::min);
+    assert!(beside(lines[3]) < 1.0, "line 4 starts at {}, beside the drop cap", beside(lines[3]));
 }
 
 #[test]
@@ -8216,6 +8549,54 @@ fn arabic_kashida_moves_marks_with_their_cluster_and_respects_nonjoiners() {
     d.settings.glyph_fallback = true;
     let cs = compose_story(&d, sid, &ComposeOptions::default());
     assert!(cs.frames[0].lines[0].glyphs.iter().all(|g| g.gid != g.face.glyph_for('\u{0640}') || g.len > 0));
+}
+
+#[test]
+fn rtl_fully_justified_last_line_without_tab_ends_at_the_right_edge() {
+    let right_edge = |direction| {
+        let pa = ParaAttrs { direction: Some(direction), align: Some(Align::FullyJustified), ..Default::default() };
+        let (d, sid, _) = doc_with("Name", Rect::new(0.0, 0.0, 200.0, 100.0), pa);
+        let cs = compose_story(&d, sid, &ComposeOptions::default());
+        let g = cs.frames[0].lines[0].glyphs.iter().filter(|g| g.visible && g.adv > 0.0).max_by(|a, b| a.x.total_cmp(&b.x)).unwrap().clone();
+        g.x + g.adv
+    };
+    let rtl = right_edge(designcraft_doc::TextDirection::RightToLeft);
+    let ltr = right_edge(designcraft_doc::TextDirection::LeftToRight);
+    assert!((rtl - 200.0).abs() < 2.0, "an RTL last line without a tab ends at the right edge, got {rtl}");
+    assert!(ltr < rtl - 100.0, "an LTR last line starts at the left edge: ltr={ltr} rtl={rtl}");
+}
+
+#[test]
+fn rtl_fully_justified_with_non_left_tab_keeps_tab_stop_fixed() {
+    let pa = ParaAttrs {
+        direction: Some(designcraft_doc::TextDirection::RightToLeft),
+        align: Some(Align::FullyJustified),
+        tabs: Some(vec![designcraft_doc::TabStop { position: 100.0, align: TabAlign::Right, leader: String::new(), align_on: String::new() }]),
+        ..Default::default()
+    };
+    let (d, sid, _) = doc_with("Name\t42", Rect::new(0.0, 0.0, 200.0, 100.0), pa);
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    let l = &cs.frames[0].lines[0];
+    let last_g = l.glyphs.iter().filter(|g| g.visible && g.adv > 0.0).max_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+    let right_edge = last_g.x + last_g.adv;
+    assert!((right_edge - 100.0).abs() < 2.0, "right tab stop should remain near 100.0, got right_edge={right_edge}");
+}
+
+#[test]
+fn rtl_fully_justified_with_left_tab_keeps_tab_stop_fixed() {
+    let pa = ParaAttrs {
+        direction: Some(designcraft_doc::TextDirection::RightToLeft),
+        align: Some(Align::FullyJustified),
+        tabs: Some(vec![designcraft_doc::TabStop { position: 100.0, align: TabAlign::Left, leader: String::new(), align_on: String::new() }]),
+        ..Default::default()
+    };
+    let (d, sid, _) = doc_with("Name\t42", Rect::new(0.0, 0.0, 200.0, 100.0), pa);
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    let l = &cs.frames[0].lines[0];
+    let after_tab: Vec<_> = l.glyphs.iter().filter(|g| g.visible && g.adv > 0.0 && g.x >= 95.0).collect();
+    assert!(!after_tab.is_empty(), "expected glyphs after left tab near 100.0, got {:?}", l.glyphs.iter().map(|g| g.x).collect::<Vec<_>>());
+    let tab_x = after_tab.iter().map(|g| g.x).reduce(f64::min).unwrap();
+    assert!((tab_x - 100.0).abs() < 2.0, "left tab stop should remain near 100.0, got tab_x={tab_x}");
 }
 
 #[test]
@@ -13965,6 +14346,55 @@ fn cross_reference_text_breaks_at_its_spaces() {
     }
 }
 
+/// A font database whose one font is a host Arabic font with a tatweel, made an AAT font by an
+/// empty `morx` table (version 2, no chains), and that font's family. `None` without such a font.
+fn aat_arabic_font(d: &Document, sid: StoryId) -> Option<(FontDb, String)> {
+    let probe = compose_story(d, sid, &ComposeOptions::default());
+    let face = probe.frames[0].lines[0].glyphs.iter().map(|g| g.face).find(|f| f.covers('ب') && f.glyph_for('\u{0640}') != 0)?;
+    let bytes = face.data();
+    if face.index() != 0 || bytes.get(..4) == Some(b"ttcf".as_slice()) || face.hb().is_none() {
+        return None;
+    }
+    let db = FontDb::with_font_dirs(Vec::new());
+    db.set_system_fallback(false);
+    db.add_font(designcraft_fonts::testing::with_morx(bytes)?);
+    Some((db, face.family.clone()))
+}
+
+#[test]
+fn kashidas_stretch_justified_arabic_in_aat_fonts() {
+    // The shaper runs no Arabic shaper for a font with a `morx` table (the macOS system Arabic
+    // fonts), so it marks no tatweel positions; justified lines must still take kashidas.
+    let text = "بسم الله الرحمن الرحيم الحمد لله رب العالمين الرحمن الرحيم مالك يوم الدين اياك نعبد واياك نستعين";
+    let para = ParaAttrs { align: Some(Align::RightJustified), direction: Some(designcraft_doc::TextDirection::RightToLeft), ..Default::default() };
+    let (mut d, sid, _) = doc_with(text, Rect::new(100.0, 100.0, 260.0, 400.0), para);
+    d.settings.glyph_fallback = true;
+    let Some((db, family)) = aat_arabic_font(&d, sid) else { return };
+    d.story_mut(sid).unwrap().format_chars(0..text.len(), |f| f.over.font_family = Some(family.clone()));
+    let cs = compose_with_db(&d, d.story(sid).unwrap(), &frame_specs(&d, sid), &ComposeOptions::default(), &db);
+    let line = &cs.frames[0].lines[0];
+    assert_eq!(line.glyphs.iter().find(|g| g.len > 0 && !text[g.byte..].starts_with(' ')).map(|g| g.face.family.as_str()), Some(family.as_str()));
+    let tatweels = line.glyphs.iter().filter(|g| g.len == 0 && g.gid != 0 && g.gid == g.face.glyph_for('\u{0640}')).count();
+    assert!(tatweels > 0, "a justified Arabic line in an AAT font took no kashidas");
+}
+
+#[test]
+fn aat_fonts_take_tatweels_only_where_letters_join() {
+    // In كلام the kaf joins the lam, but the alef joins nothing after it: whatever the shaper
+    // makes of lam-alef (one ligature cluster in a real AAT font), no tatweel goes before the meem.
+    let text = "كلام";
+    let (mut d, sid, _) = doc_with(text, Rect::new(0.0, 0.0, 200.0, 100.0), ParaAttrs::default());
+    d.settings.glyph_fallback = true;
+    let Some((db, family)) = aat_arabic_font(&d, sid) else { return };
+    let face = db.face(&family, "Regular");
+    assert_eq!(face.family, family);
+    let shaped = designcraft_fonts::shape(&face, text, &[], |c| c);
+    let safe = |ch: char| shaped.iter().filter(|g| g.cluster == text.find(ch).unwrap()).any(|g| g.safe_tatweel_before);
+    assert!(safe('ل'), "kaf joins lam: {shaped:?}");
+    assert!(!safe('م'), "alef doesn't join meem: {shaped:?}");
+    assert!(!safe('ك'), "nothing before the word: {shaped:?}");
+}
+
 /// A page number in a table cell of a frame on a document page shows that page's number, as the
 /// frame's own text does. The cell took its page only from a story composed for a page (a parent
 /// item), so a footer table on a document page (an overridden parent item) showed `#` (#3730).
@@ -15467,4 +15897,28 @@ fn rotated_frame_custom_jump_wrap_uses_frame_local_bounds() {
     assert!(col0_only.iter().all(|l| l.baseline <= 50.0), "JumpToNextColumn must leave nothing below y=50 in col 0: {col0_only:?}");
     assert!(!col1.is_empty(), "text must jump to col 1");
     assert!(col1[0].baseline < 25.0, "jumped text must start near top of col 1: {:?}", col1[0]);
+}
+
+#[test]
+fn wrap_edit_path_keeps_a_narrow_ring_and_a_backtracking_open_path() {
+    use designcraft_doc::{Item, Shape};
+    use designcraft_geom::{PathData, SubPath};
+    let mut d = Document::new(&NewDocument::default());
+    let lid = d.default_layer();
+    let mut it = Item::new(ItemId(d.alloc()), lid, Shape::Rectangle, designcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)));
+    it.wrap.mode = WrapMode::BoundingBox;
+    it.wrap.offsets = [0.0, -49.875, 0.0, -49.875];
+    let path = wrap_edit_path(&d, &it, Affine::IDENTITY, false).expect("a thin ring is still an outline");
+    let b = path.bounds().unwrap();
+    assert!(b.height() > 99.0 && b.width() > 0.2, "the thin outline keeps its extent: {b:?}");
+
+    let mut open = Item::new(
+        ItemId(d.alloc()),
+        lid,
+        Shape::Polygon,
+        PathData::new(vec![SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(50.0, 0.0)], false)]),
+    );
+    open.wrap.mode = WrapMode::Contour;
+    let path = wrap_edit_path(&d, &open, Affine::IDENTITY, false).expect("an open path has an outline");
+    assert!(path.bounds().unwrap().x1 >= 99.0, "the far end of a doubling-back path survives");
 }
