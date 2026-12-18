@@ -18,7 +18,7 @@
     "windows": {
       "./target/release/designcraft.exe": {
         "file": "designcraft.exe",
-        "sha256": "bece00b30ae1ded6a7ab96d4dd618ec86de337263788524e115b6fa60c8b7f7f"
+        "sha256": "daa8689e26ed4a644b2adc61b9a1a7c9c4e24a900851655b9021de81d1e7350f"
       }
     }
   },
