@@ -1,0 +1,25 @@
+{
+  "name": "designcraft",
+  "uuid": "a94bf54f-f188-454c-b355-87e6b3291f51",
+  "version": "0.22.0",
+  "description": "DesignCraft: An open-source page and layout design editor written from scratch in pure Rust",
+  "keywords": [
+    "design_soft",
+    "designcraft"
+  ],
+  "author": "funxdata",
+  "type": "design_soft",
+  "license": "MIT OR Apache-2.0",
+  "exports": {},
+  "platform-exports": {
+    "windows": {
+      "./target/release/designcraft.exe": "designcraft.exe"
+    },
+    "linux": {
+      "./target/release/designcraft": "designcraft.bin"
+    },
+    "macos": {
+      "./target/release/designcraft": "designcraft.app"
+    }
+  }
+}
