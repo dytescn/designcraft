@@ -9,17 +9,20 @@
   "license": "MIT OR Apache-2.0",
   "name": "designcraft",
   "platform-exports": {
-    "linux": {
+    "windows_x64": {
+      "./target/release/designcraft.exe": "designcraft.exe"
+    },
+    "linux_x64": {
       "./target/release/designcraft": "designcraft.bin"
     },
-    "macos": {
+    "linux_arm64": {
+      "./target/release/designcraft": "designcraft.arm"
+    },
+    "macos_x64": {
       "./target/release/designcraft": "designcraft.app"
     },
-    "windows": {
-      "./target/release/designcraft.exe": {
-        "file": "designcraft.exe",
-        "sha256": "daa8689e26ed4a644b2adc61b9a1a7c9c4e24a900851655b9021de81d1e7350f"
-      }
+    "macos_arm64": {
+      "./target/release/designcraft": "designcraft.app"
     }
   },
   "type": "design_soft",
